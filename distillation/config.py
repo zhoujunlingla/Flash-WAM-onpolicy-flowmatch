@@ -97,6 +97,12 @@ cfg.action_loss_weight = 1.0
 cfg.action_distill_mode = "x0"          # action consistency function parametrization
 cfg.action_aware_weight = 0.01          # small weight for action-aware regularizer
 
+# Action flow matching distribution correction. Defaults preserve official Flash-WAM.
+cfg.action_fm_data_weight = float(os.environ.get("ACTION_FM_DATA_WEIGHT", "0.0"))
+cfg.action_fm_onpolicy_weight = float(os.environ.get("ACTION_FM_ONPOLICY_WEIGHT", "0.0"))
+cfg.action_fm_onpolicy_warmup = int(os.environ.get("ACTION_FM_ONPOLICY_WARMUP", "1000"))
+cfg.action_fm_onpolicy_every = int(os.environ.get("ACTION_FM_ONPOLICY_EVERY", "8"))
+
 # ============================================================
 # LCM Hyperparameters
 # ============================================================

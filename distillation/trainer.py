@@ -84,6 +84,13 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                             f"mode = {self.action_distill_mode}")
             if self.action_aware:
                 logger.info(f"  action_aware_weight = {config.action_aware_weight}")
+            if getattr(config, 'action_fm_data_weight', 0.0) > 0:
+                logger.info(f"  action_fm_data_weight = {config.action_fm_data_weight}")
+            if getattr(config, 'action_fm_onpolicy_weight', 0.0) > 0:
+                logger.info(
+                    f"  action_fm_onpolicy_weight = {config.action_fm_onpolicy_weight}, "
+                    f"warmup = {config.action_fm_onpolicy_warmup}, "
+                    f"every = {config.action_fm_onpolicy_every}")
             logger.info(f"Empty embedding shape: {self.empty_emb.shape}")
 
         # ==============================================================
@@ -256,6 +263,8 @@ class FlashWAMDistiller(DataMixin, StepMixin):
         acc_video_losses = []
         acc_action_losses = []
         acc_action_aware_losses = []
+        acc_action_fm_data_losses = []
+        acc_action_fm_onpolicy_losses = []
         step_in_acc = 0
 
         progress_bar = tqdm(
@@ -271,6 +280,8 @@ class FlashWAMDistiller(DataMixin, StepMixin):
             acc_video_losses.append(result["video_loss"])
             acc_action_losses.append(result["action_loss"])
             acc_action_aware_losses.append(result["action_aware_loss"])
+            acc_action_fm_data_losses.append(result["action_fm_data_loss"])
+            acc_action_fm_onpolicy_losses.append(result["action_fm_onpolicy_loss"])
             step_in_acc += 1
 
             if result["should_sync"]:
@@ -297,10 +308,14 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                 avg_video_loss = dist_mean(torch.stack(acc_video_losses).sum()).item()
                 avg_action_loss = dist_mean(torch.stack(acc_action_losses).sum()).item()
                 avg_action_aware_loss = dist_mean(torch.stack(acc_action_aware_losses).sum()).item()
+                avg_action_fm_data_loss = dist_mean(torch.stack(acc_action_fm_data_losses).sum()).item()
+                avg_action_fm_onpolicy_loss = dist_mean(torch.stack(acc_action_fm_onpolicy_losses).sum()).item()
                 acc_losses = []
                 acc_video_losses = []
                 acc_action_losses = []
                 acc_action_aware_losses = []
+                acc_action_fm_data_losses = []
+                acc_action_fm_onpolicy_losses = []
                 step_in_acc = 0
 
                 torch.cuda.synchronize()
@@ -329,6 +344,12 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                     if self.action_aware:
                         postfix["aa"] = f"{avg_action_aware_loss:.4f}"
                         log_dict["loss/action_aware"] = avg_action_aware_loss
+                    if getattr(config, 'action_fm_data_weight', 0.0) > 0:
+                        postfix["fm_d"] = f"{avg_action_fm_data_loss:.4f}"
+                        log_dict["loss/action_fm_data"] = avg_action_fm_data_loss
+                    if getattr(config, 'action_fm_onpolicy_weight', 0.0) > 0:
+                        postfix["fm_op"] = f"{avg_action_fm_onpolicy_loss:.4f}"
+                        log_dict["loss/action_fm_onpolicy"] = avg_action_fm_onpolicy_loss
                     progress_bar.set_postfix(postfix)
                     if config.enable_wandb and HAS_WANDB:
                         wandb.log(log_dict, step=self.step)

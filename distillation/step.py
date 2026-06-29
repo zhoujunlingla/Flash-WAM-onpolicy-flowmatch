@@ -5,6 +5,10 @@ from einops import rearrange
 
 from utils import data_seq_to_patch, logger
 from consistency import scalings_for_boundary_conditions
+from action_flow_matching import (
+    action_flow_endpoint_loss,
+    masked_action_flow_loss,
+)
 
 
 class StepMixin:
@@ -39,6 +43,60 @@ class StepMixin:
             sigma_5d, sigma_data=sigma_data)
         pred_x0 = noisy_latent - sigma_5d * v_pred
         return c_skip * noisy_latent + c_out * pred_x0
+
+    def _sample_action_flow_source(self, action_latent, mask, num_frames):
+        max_start = max(self.config.num_train_timesteps - self.k_action, 1)
+        ids = torch.randint(0, max_start, (num_frames,), device=self.device)
+        end_ids = (ids + self.k_action).clamp(max=self.config.num_train_timesteps - 1)
+        sigma_start = self.train_scheduler_action.sigmas[ids].to(self.device)
+        sigma_end = self.train_scheduler_action.sigmas[end_ids].to(self.device)
+        timesteps = self.train_scheduler_action.timesteps[ids].to(self.device)
+        noise = torch.randn_like(action_latent)
+        noisy_action = self.train_scheduler_action.add_noise(
+            action_latent, noise, timesteps, t_dim=2)
+        return noisy_action * mask.float(), timesteps, sigma_start, sigma_end
+
+    def _replace_action_source(self, input_dict, action_latent, noisy_action, timesteps):
+        B = action_latent.shape[0]
+        return {
+            'latent_dict': {**input_dict['latent_dict']},
+            'action_dict': {
+                **input_dict['action_dict'],
+                'latent': action_latent,
+                'noisy_latents': noisy_action,
+                'timesteps': timesteps[None].repeat(B, 1),
+                'cond_timesteps': torch.zeros_like(timesteps)[None].repeat(B, 1),
+            },
+            'chunk_size': input_dict['chunk_size'],
+            'window_size': input_dict['window_size'],
+        }
+
+    def _action_fm_onpolicy_loss(
+        self,
+        input_dict,
+        student_action_pred,
+        actions_mask,
+        num_frames,
+    ):
+        with torch.no_grad():
+            action_latent = student_action_pred.detach() * actions_mask.float()
+            noisy_action, timesteps, sigma_start, sigma_end = self._sample_action_flow_source(
+                action_latent, actions_mask, num_frames)
+            fm_input = self._replace_action_source(
+                input_dict, action_latent, noisy_action, timesteps)
+            _, teacher_action_v_seq = self.teacher(fm_input, train_mode=True)
+            teacher_action_v = self._extract_action_v(teacher_action_v_seq, num_frames)
+
+        _, student_action_v_seq = self.student(fm_input, train_mode=True)
+        student_action_v = self._extract_action_v(student_action_v_seq, num_frames)
+        delta = (sigma_end - sigma_start)[None, None, :, None, None].to(student_action_v)
+        return masked_action_flow_loss(
+            noisy_action + delta * student_action_v,
+            noisy_action + delta * teacher_action_v.detach(),
+            actions_mask,
+            self.config.loss_type,
+            self.config.huber_c,
+        )
 
     # ==================================================================
     # One training step
@@ -220,8 +278,23 @@ class StepMixin:
             aa_diff = (student_action_v.float() - action_targets.float().detach()) * mask
             action_aware_loss = (aa_diff ** 2).sum() / mask.sum().clamp(min=1)
 
+        # ---- 6c. Action flow matching on data-noised sources (zero extra forward) ----
+        action_fm_data_loss = torch.tensor(0.0, device=self.device)
+        if self.distill_action and getattr(self.config, 'action_fm_data_weight', 0.0) > 0:
+            action_fm_data_loss = action_flow_endpoint_loss(
+                input_dict['action_dict']['noisy_latents'],
+                student_action_v,
+                action_v_5d,
+                sigma_start_action,
+                sigma_end_action,
+                actions_mask,
+                self.config.loss_type,
+                self.config.huber_c,
+            )
+
         loss = video_loss + self.config.action_loss_weight * action_loss \
-               + getattr(self.config, 'action_aware_weight', 0.0) * action_aware_loss
+               + getattr(self.config, 'action_aware_weight', 0.0) * action_aware_loss \
+               + getattr(self.config, 'action_fm_data_weight', 0.0) * action_fm_data_loss
 
         loss = loss / self.gradient_accumulation_steps
 
@@ -232,10 +305,32 @@ class StepMixin:
 
         loss.backward()
 
+        # ---- 6d. Low-frequency on-policy action flow matching ----
+        action_fm_onpolicy_loss = torch.tensor(0.0, device=self.device)
+        op_weight = getattr(self.config, 'action_fm_onpolicy_weight', 0.0)
+        op_every = max(int(getattr(self.config, 'action_fm_onpolicy_every', 8)), 1)
+        op_warmup = int(getattr(self.config, 'action_fm_onpolicy_warmup', 1000))
+        if (
+            self.distill_action
+            and op_weight > 0
+            and should_sync
+            and self.step >= op_warmup
+            and self.step % op_every == 0
+        ):
+            action_fm_onpolicy_loss = self._action_fm_onpolicy_loss(
+                input_dict, student_action_pred, actions_mask, num_frames)
+            op_loss = op_weight * action_fm_onpolicy_loss / self.gradient_accumulation_steps
+            if torch.isfinite(op_loss):
+                op_loss.backward()
+            elif self.config.rank == 0:
+                logger.warning(f"[step {self.step}] NaN/Inf action_fm_onpolicy_loss, skipping")
+
         return {
             "loss": loss.detach(),
             "video_loss": video_loss.detach(),
             "action_loss": action_loss.detach() if self.distill_action else action_loss,
             "action_aware_loss": action_aware_loss.detach() if self.action_aware else action_aware_loss,
+            "action_fm_data_loss": action_fm_data_loss.detach(),
+            "action_fm_onpolicy_loss": action_fm_onpolicy_loss.detach(),
             "should_sync": should_sync,
         }
