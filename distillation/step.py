@@ -48,9 +48,11 @@ class StepMixin:
         max_start = max(self.config.num_train_timesteps - self.k_action, 1)
         ids = torch.randint(0, max_start, (num_frames,), device=self.device)
         end_ids = (ids + self.k_action).clamp(max=self.config.num_train_timesteps - 1)
-        sigma_start = self.train_scheduler_action.sigmas[ids].to(self.device)
-        sigma_end = self.train_scheduler_action.sigmas[end_ids].to(self.device)
-        timesteps = self.train_scheduler_action.timesteps[ids].to(self.device)
+        sigmas = self.train_scheduler_action.sigmas.to(self.device)
+        timesteps_table = self.train_scheduler_action.timesteps.to(self.device)
+        sigma_start = sigmas[ids]
+        sigma_end = sigmas[end_ids]
+        timesteps = timesteps_table[ids]
         noise = torch.randn_like(action_latent)
         noisy_action = self.train_scheduler_action.add_noise(
             action_latent, noise, timesteps, t_dim=2)
