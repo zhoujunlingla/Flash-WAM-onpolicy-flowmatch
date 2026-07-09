@@ -25,6 +25,20 @@ try:
 except ImportError:
     HAS_WANDB = False
 
+
+def _load_wandb_env_file():
+    env_path = Path.home() / "wandb-local-env.sh"
+    if not env_path.exists():
+        return
+    # ponytail: this generated file contains only simple export assignments.
+    for raw in env_path.read_text().splitlines():
+        line = raw.strip()
+        if not line.startswith("export ") or "=" not in line:
+            continue
+        key, value = line[len("export "):].split("=", 1)
+        if key not in os.environ:
+            os.environ[key] = value.strip().strip("'").strip('"')
+
 from data import DataMixin
 from step import StepMixin
 from ema import update_ema
@@ -50,10 +64,14 @@ class FlashWAMDistiller(DataMixin, StepMixin):
             config, 'num_ddim_timesteps_action', config.num_ddim_timesteps)
 
         # WandB
-        if config.enable_wandb and HAS_WANDB and config.rank == 0:
+        if config.enable_wandb and config.rank == 0:
+            _load_wandb_env_file()
+            if not HAS_WANDB:
+                raise RuntimeError("ENABLE_WANDB=1 but wandb is not installed")
             wandb.init(
-                project="lcm_video_distill_lingbot_va",
+                project=getattr(config, "wandb_project", "wam-speedup"),
                 entity=getattr(config, "wandb_entity", None),
+                name=getattr(config, "wandb_run_name", None),
                 config=dict(config),
             )
 
@@ -91,6 +109,8 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                     f"  action_fm_onpolicy_weight = {config.action_fm_onpolicy_weight}, "
                     f"warmup = {config.action_fm_onpolicy_warmup}, "
                     f"every = {config.action_fm_onpolicy_every}")
+            if getattr(config, 'action_fm_anchor_weight', 0.0) > 0:
+                logger.info(f"  action_fm_anchor_weight = {config.action_fm_anchor_weight}")
             logger.info(f"Empty embedding shape: {self.empty_emb.shape}")
 
         # ==============================================================
@@ -264,7 +284,13 @@ class FlashWAMDistiller(DataMixin, StepMixin):
         acc_action_losses = []
         acc_action_aware_losses = []
         acc_action_fm_data_losses = []
-        acc_action_fm_onpolicy_losses = []
+        acc_action_fm_anchor_losses = []
+        acc_action_fm_velocity_raw_losses = []
+        acc_action_fm_velocity_weighted_losses = []
+        acc_action_fm_gap_means = []
+        acc_action_fm_easy_fractions = []
+        acc_action_fm_repair_fractions = []
+        acc_action_fm_hard_fractions = []
         step_in_acc = 0
 
         progress_bar = tqdm(
@@ -281,7 +307,15 @@ class FlashWAMDistiller(DataMixin, StepMixin):
             acc_action_losses.append(result["action_loss"])
             acc_action_aware_losses.append(result["action_aware_loss"])
             acc_action_fm_data_losses.append(result["action_fm_data_loss"])
-            acc_action_fm_onpolicy_losses.append(result["action_fm_onpolicy_loss"])
+            acc_action_fm_anchor_losses.append(result["action_fm_anchor_loss"])
+            acc_action_fm_velocity_raw_losses.append(
+                result["action_fm_velocity_raw_loss"])
+            acc_action_fm_velocity_weighted_losses.append(
+                result["action_fm_velocity_weighted_loss"])
+            acc_action_fm_gap_means.append(result["action_fm_gap_mean"])
+            acc_action_fm_easy_fractions.append(result["action_fm_easy_fraction"])
+            acc_action_fm_repair_fractions.append(result["action_fm_repair_fraction"])
+            acc_action_fm_hard_fractions.append(result["action_fm_hard_fraction"])
             step_in_acc += 1
 
             if result["should_sync"]:
@@ -309,13 +343,32 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                 avg_action_loss = dist_mean(torch.stack(acc_action_losses).sum()).item()
                 avg_action_aware_loss = dist_mean(torch.stack(acc_action_aware_losses).sum()).item()
                 avg_action_fm_data_loss = dist_mean(torch.stack(acc_action_fm_data_losses).sum()).item()
-                avg_action_fm_onpolicy_loss = dist_mean(torch.stack(acc_action_fm_onpolicy_losses).sum()).item()
+                avg_action_fm_anchor_loss = dist_mean(
+                    torch.stack(acc_action_fm_anchor_losses).sum()).item()
+                avg_action_fm_velocity_raw_loss = dist_mean(
+                    torch.stack(acc_action_fm_velocity_raw_losses).sum()).item()
+                avg_action_fm_velocity_weighted_loss = dist_mean(
+                    torch.stack(acc_action_fm_velocity_weighted_losses).sum()).item()
+                avg_action_fm_gap_mean = dist_mean(
+                    torch.stack(acc_action_fm_gap_means).sum()).item()
+                avg_action_fm_easy_fraction = dist_mean(
+                    torch.stack(acc_action_fm_easy_fractions).sum()).item()
+                avg_action_fm_repair_fraction = dist_mean(
+                    torch.stack(acc_action_fm_repair_fractions).sum()).item()
+                avg_action_fm_hard_fraction = dist_mean(
+                    torch.stack(acc_action_fm_hard_fractions).sum()).item()
                 acc_losses = []
                 acc_video_losses = []
                 acc_action_losses = []
                 acc_action_aware_losses = []
                 acc_action_fm_data_losses = []
-                acc_action_fm_onpolicy_losses = []
+                acc_action_fm_anchor_losses = []
+                acc_action_fm_velocity_raw_losses = []
+                acc_action_fm_velocity_weighted_losses = []
+                acc_action_fm_gap_means = []
+                acc_action_fm_easy_fractions = []
+                acc_action_fm_repair_fractions = []
+                acc_action_fm_hard_fractions = []
                 step_in_acc = 0
 
                 torch.cuda.synchronize()
@@ -332,8 +385,10 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                     }
                     log_dict = {
                         "loss/total": avg_loss,
+                        "train/loss": avg_loss,
                         "train/grad_norm": total_norm.item(),
                         "train/lr": lr,
+                        "train/step": self.step,
                     }
                     if self.distill_video:
                         postfix["v"] = f"{avg_video_loss:.4f}"
@@ -348,8 +403,18 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                         postfix["fm_d"] = f"{avg_action_fm_data_loss:.4f}"
                         log_dict["loss/action_fm_data"] = avg_action_fm_data_loss
                     if getattr(config, 'action_fm_onpolicy_weight', 0.0) > 0:
-                        postfix["fm_op"] = f"{avg_action_fm_onpolicy_loss:.4f}"
-                        log_dict["loss/action_fm_onpolicy"] = avg_action_fm_onpolicy_loss
+                        postfix["fm_op"] = f"{avg_action_fm_velocity_weighted_loss:.4f}"
+                        log_dict.update({
+                            "loss/action_fm_velocity_raw": avg_action_fm_velocity_raw_loss,
+                            "loss/action_fm_velocity_weighted": avg_action_fm_velocity_weighted_loss,
+                            "onpolicy/gap_mean": avg_action_fm_gap_mean,
+                            "onpolicy/easy_fraction": avg_action_fm_easy_fraction,
+                            "onpolicy/repair_fraction": avg_action_fm_repair_fraction,
+                            "onpolicy/hard_fraction": avg_action_fm_hard_fraction,
+                        })
+                    if getattr(config, 'action_fm_anchor_weight', 0.0) > 0:
+                        postfix["anchor"] = f"{avg_action_fm_anchor_loss:.4f}"
+                        log_dict["loss/action_fm_anchor"] = avg_action_fm_anchor_loss
                     progress_bar.set_postfix(postfix)
                     if config.enable_wandb and HAS_WANDB:
                         wandb.log(log_dict, step=self.step)

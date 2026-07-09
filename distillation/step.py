@@ -1,5 +1,6 @@
 """Consistency / loss training step (StepMixin)."""
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from einops import rearrange
 
@@ -7,7 +8,13 @@ from utils import data_seq_to_patch, logger
 from consistency import scalings_for_boundary_conditions
 from action_flow_matching import (
     action_flow_endpoint_loss,
-    masked_action_flow_loss,
+    gap_bucket_weights,
+    masked_huber_per_sample,
+    offline_anchor_element_weights,
+    onpolicy_gap,
+    reduce_onpolicy_velocity_loss,
+    sample_scheduler_sigmas,
+    weighted_masked_huber_loss,
 )
 
 
@@ -44,30 +51,31 @@ class StepMixin:
         pred_x0 = noisy_latent - sigma_5d * v_pred
         return c_skip * noisy_latent + c_out * pred_x0
 
-    def _sample_action_flow_source(self, action_latent, mask, num_frames):
-        max_start = max(self.config.num_train_timesteps - self.k_action, 1)
-        ids = torch.randint(0, max_start, (num_frames,), device=self.device)
-        end_ids = (ids + self.k_action).clamp(max=self.config.num_train_timesteps - 1)
+    def _sample_action_flow_source(self, action_latent, mask):
         sigmas = self.train_scheduler_action.sigmas.to(self.device)
         timesteps_table = self.train_scheduler_action.timesteps.to(self.device)
-        sigma_start = sigmas[ids]
-        sigma_end = sigmas[end_ids]
+        ids, sigma_start = sample_scheduler_sigmas(
+            sigmas,
+            action_latent.shape[0],
+            self.config.action_fm_onpolicy_sigma_min,
+            self.config.action_fm_onpolicy_sigma_max,
+        )
         timesteps = timesteps_table[ids]
+        sigma = sigma_start[:, None, None, None, None].to(action_latent)
         noise = torch.randn_like(action_latent)
-        noisy_action = self.train_scheduler_action.add_noise(
-            action_latent, noise, timesteps, t_dim=2)
-        return noisy_action * mask.float(), timesteps, sigma_start, sigma_end
+        noisy_action = ((1 - sigma) * action_latent.detach() + sigma * noise) * mask.float()
+        return noisy_action, timesteps, sigma_start
 
     def _replace_action_source(self, input_dict, action_latent, noisy_action, timesteps):
-        B = action_latent.shape[0]
+        action_timesteps = timesteps[:, None].repeat(1, action_latent.shape[2])
         return {
             'latent_dict': {**input_dict['latent_dict']},
             'action_dict': {
                 **input_dict['action_dict'],
                 'latent': action_latent,
                 'noisy_latents': noisy_action,
-                'timesteps': timesteps[None].repeat(B, 1),
-                'cond_timesteps': torch.zeros_like(timesteps)[None].repeat(B, 1),
+                'timesteps': action_timesteps,
+                'cond_timesteps': torch.zeros_like(action_timesteps),
             },
             'chunk_size': input_dict['chunk_size'],
             'window_size': input_dict['window_size'],
@@ -76,14 +84,14 @@ class StepMixin:
     def _action_fm_onpolicy_loss(
         self,
         input_dict,
-        student_action_pred,
+        student_x0_proposal,
         actions_mask,
         num_frames,
     ):
         with torch.no_grad():
-            action_latent = student_action_pred.detach() * actions_mask.float()
-            noisy_action, timesteps, sigma_start, sigma_end = self._sample_action_flow_source(
-                action_latent, actions_mask, num_frames)
+            action_latent = student_x0_proposal.detach() * actions_mask.float()
+            noisy_action, timesteps, sigma_start = self._sample_action_flow_source(
+                action_latent, actions_mask)
             fm_input = self._replace_action_source(
                 input_dict, action_latent, noisy_action, timesteps)
             _, teacher_action_v_seq = self.teacher(fm_input, train_mode=True)
@@ -91,12 +99,79 @@ class StepMixin:
 
         _, student_action_v_seq = self.student(fm_input, train_mode=True)
         student_action_v = self._extract_action_v(student_action_v_seq, num_frames)
-        delta = (sigma_end - sigma_start)[None, None, :, None, None].to(student_action_v)
-        return masked_action_flow_loss(
-            noisy_action + delta * student_action_v,
-            noisy_action + delta * teacher_action_v.detach(),
+        sigma = sigma_start[:, None, None, None, None].to(student_action_v)
+        student_x0 = noisy_action - sigma * student_action_v
+        teacher_x0 = noisy_action - sigma * teacher_action_v.detach()
+        gap = onpolicy_gap(
+            student_x0,
+            teacher_x0,
             actions_mask,
-            self.config.loss_type,
+            sigma_start,
+            self.config.action_fm_onpolicy_sigma_ref,
+        )
+        bucket_weights, easy_fraction, repair_fraction, hard_fraction = gap_bucket_weights(
+            gap,
+            self.config.action_fm_onpolicy_gap_low,
+            self.config.action_fm_onpolicy_gap_high,
+            self.config.action_fm_onpolicy_easy_weight,
+            self.config.action_fm_onpolicy_repair_weight,
+            self.config.action_fm_onpolicy_hard_weight,
+        )
+        per_sample_loss = masked_huber_per_sample(
+            student_action_v,
+            teacher_action_v,
+            actions_mask,
+            self.config.huber_c,
+        )
+        raw_loss, weighted_loss = reduce_onpolicy_velocity_loss(
+            per_sample_loss,
+            bucket_weights,
+            self.config.action_fm_onpolicy_weight,
+        )
+        return {
+            "raw_loss": raw_loss,
+            "weighted_loss": weighted_loss,
+            "gap_mean": gap.mean(),
+            "easy_fraction": easy_fraction,
+            "repair_fraction": repair_fraction,
+            "hard_fraction": hard_fraction,
+            "finite_tensors": (
+                action_latent,
+                noisy_action,
+                sigma_start,
+                teacher_action_v,
+                student_action_v,
+                gap,
+                bucket_weights,
+                raw_loss,
+                weighted_loss,
+            ),
+        }
+
+    def _all_ranks_finite(self, tensors):
+        finite = torch.stack([torch.isfinite(tensor).all() for tensor in tensors]).all()
+        finite = finite.to(device=self.device, dtype=torch.int32)
+        if dist.is_initialized():
+            dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+        return bool(finite.item())
+
+    def _offline_action_anchor_loss(
+        self,
+        noisy_action,
+        student_action_v,
+        teacher_action_v,
+        sigma_start,
+        clean_action,
+        actions_mask,
+    ):
+        sigma = sigma_start[None, None, :, None, None].to(student_action_v)
+        student_x0 = noisy_action - sigma * student_action_v
+        teacher_x0 = noisy_action - sigma * teacher_action_v.detach()
+        weights = offline_anchor_element_weights(clean_action, actions_mask)
+        return weighted_masked_huber_loss(
+            student_x0,
+            teacher_x0,
+            weights,
             self.config.huber_c,
         )
 
@@ -196,9 +271,9 @@ class StepMixin:
         # ---- 4b. Action prediction ----
         if self.distill_action:
             student_action_v = self._extract_action_v(student_action_v_seq, num_frames)
+            sigma_s_a_5d = sigma_start_action[None, None, :, None, None].to(student_action_v)
             if self.action_distill_mode == "x0":
                 # Action consistency function: f = x_σ - σ · v
-                sigma_s_a_5d = sigma_start_action[None, None, :, None, None].to(student_action_v)
                 student_action_pred = input_dict['action_dict']['noisy_latents'] - \
                                       sigma_s_a_5d * student_action_v
             else:
@@ -294,45 +369,89 @@ class StepMixin:
                 self.config.huber_c,
             )
 
+        # ---- 6d. Offline x0 manifold anchor (reuses the main forward) ----
+        action_fm_anchor_loss = torch.tensor(0.0, device=self.device)
+        anchor_weight = getattr(self.config, 'action_fm_anchor_weight', 0.0)
+        v2_warmup = int(getattr(self.config, 'action_fm_onpolicy_warmup', 1000))
+        if self.distill_action and anchor_weight > 0 and self.step >= v2_warmup:
+            action_fm_anchor_loss = self._offline_action_anchor_loss(
+                input_dict['action_dict']['noisy_latents'],
+                student_action_v,
+                action_v_5d,
+                sigma_start_action,
+                input_dict['action_dict']['latent'],
+                actions_mask,
+            )
+
         loss = video_loss + self.config.action_loss_weight * action_loss \
                + getattr(self.config, 'action_aware_weight', 0.0) * action_aware_loss \
-               + getattr(self.config, 'action_fm_data_weight', 0.0) * action_fm_data_loss
+               + getattr(self.config, 'action_fm_data_weight', 0.0) * action_fm_data_loss \
+               + anchor_weight * action_fm_anchor_loss
 
         loss = loss / self.gradient_accumulation_steps
-
-        if not torch.isfinite(loss):
+        main_loss_finite = bool(torch.isfinite(loss).item())
+        if not main_loss_finite:
             if self.config.rank == 0:
                 logger.warning(f"[step {self.step}] NaN/Inf loss, skipping")
             loss = torch.zeros(1, device=self.device, requires_grad=True)
 
         loss.backward()
+        total_backward_loss = loss.detach()
+        anchor_backward_loss = (
+            anchor_weight * action_fm_anchor_loss.detach() /
+            self.gradient_accumulation_steps
+            if main_loss_finite else torch.tensor(0.0, device=self.device)
+        )
 
-        # ---- 6d. Low-frequency on-policy action flow matching ----
-        action_fm_onpolicy_loss = torch.tensor(0.0, device=self.device)
+        # ---- 6e. Low-frequency on-policy direct velocity matching ----
+        action_fm_velocity_raw_loss = torch.tensor(0.0, device=self.device)
+        action_fm_velocity_weighted_loss = torch.tensor(0.0, device=self.device)
+        action_fm_gap_mean = torch.tensor(0.0, device=self.device)
+        action_fm_easy_fraction = torch.tensor(0.0, device=self.device)
+        action_fm_repair_fraction = torch.tensor(0.0, device=self.device)
+        action_fm_hard_fraction = torch.tensor(0.0, device=self.device)
         op_weight = getattr(self.config, 'action_fm_onpolicy_weight', 0.0)
         op_every = max(int(getattr(self.config, 'action_fm_onpolicy_every', 8)), 1)
-        op_warmup = int(getattr(self.config, 'action_fm_onpolicy_warmup', 1000))
         if (
             self.distill_action
             and op_weight > 0
             and should_sync
-            and self.step >= op_warmup
+            and self.step >= v2_warmup
             and self.step % op_every == 0
         ):
-            action_fm_onpolicy_loss = self._action_fm_onpolicy_loss(
-                input_dict, student_action_pred, actions_mask, num_frames)
-            op_loss = op_weight * action_fm_onpolicy_loss / self.gradient_accumulation_steps
-            if torch.isfinite(op_loss):
-                op_loss.backward()
+            student_x0_proposal = (
+                input_dict['action_dict']['noisy_latents'] -
+                sigma_s_a_5d * student_action_v.detach()
+            ).detach()
+            onpolicy = self._action_fm_onpolicy_loss(
+                input_dict, student_x0_proposal, actions_mask, num_frames)
+            if self._all_ranks_finite(onpolicy["finite_tensors"]):
+                onpolicy["weighted_loss"].backward()
+                action_fm_velocity_raw_loss = onpolicy["raw_loss"].detach()
+                action_fm_velocity_weighted_loss = onpolicy["weighted_loss"].detach()
+                action_fm_gap_mean = onpolicy["gap_mean"].detach()
+                action_fm_easy_fraction = onpolicy["easy_fraction"]
+                action_fm_repair_fraction = onpolicy["repair_fraction"]
+                action_fm_hard_fraction = onpolicy["hard_fraction"]
+                total_backward_loss = (
+                    total_backward_loss + action_fm_velocity_weighted_loss)
             elif self.config.rank == 0:
-                logger.warning(f"[step {self.step}] NaN/Inf action_fm_onpolicy_loss, skipping")
+                logger.warning(
+                    f"[step {self.step}] non-finite on-policy state on at least one rank, "
+                    "skipping on-policy backward")
 
         return {
-            "loss": loss.detach(),
+            "loss": total_backward_loss,
             "video_loss": video_loss.detach(),
             "action_loss": action_loss.detach() if self.distill_action else action_loss,
             "action_aware_loss": action_aware_loss.detach() if self.action_aware else action_aware_loss,
             "action_fm_data_loss": action_fm_data_loss.detach(),
-            "action_fm_onpolicy_loss": action_fm_onpolicy_loss.detach(),
+            "action_fm_anchor_loss": anchor_backward_loss,
+            "action_fm_velocity_raw_loss": action_fm_velocity_raw_loss,
+            "action_fm_velocity_weighted_loss": action_fm_velocity_weighted_loss,
+            "action_fm_gap_mean": action_fm_gap_mean,
+            "action_fm_easy_fraction": action_fm_easy_fraction,
+            "action_fm_repair_fraction": action_fm_repair_fraction,
+            "action_fm_hard_fraction": action_fm_hard_fraction,
             "should_sync": should_sync,
         }

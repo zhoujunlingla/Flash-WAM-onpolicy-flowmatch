@@ -102,6 +102,15 @@ cfg.action_fm_data_weight = float(os.environ.get("ACTION_FM_DATA_WEIGHT", "0.0")
 cfg.action_fm_onpolicy_weight = float(os.environ.get("ACTION_FM_ONPOLICY_WEIGHT", "0.0"))
 cfg.action_fm_onpolicy_warmup = int(os.environ.get("ACTION_FM_ONPOLICY_WARMUP", "1000"))
 cfg.action_fm_onpolicy_every = int(os.environ.get("ACTION_FM_ONPOLICY_EVERY", "8"))
+cfg.action_fm_onpolicy_sigma_min = 0.05
+cfg.action_fm_onpolicy_sigma_max = 0.5
+cfg.action_fm_onpolicy_sigma_ref = 0.25
+cfg.action_fm_onpolicy_gap_low = 0.05
+cfg.action_fm_onpolicy_gap_high = 0.35
+cfg.action_fm_onpolicy_easy_weight = 0.25
+cfg.action_fm_onpolicy_repair_weight = 1.5
+cfg.action_fm_onpolicy_hard_weight = 0.0
+cfg.action_fm_anchor_weight = float(os.environ.get("ACTION_FM_ANCHOR_WEIGHT", "0.0"))
 
 # ============================================================
 # LCM Hyperparameters
@@ -134,6 +143,10 @@ cfg.cfg_prob = 0.0                # no random CFG dropout — teacher handles CF
 # ============================================================
 cfg.save_interval = 1000
 cfg.gc_interval = 50
-cfg.enable_wandb = True
-cfg.wandb_entity = None
+cfg.enable_wandb = os.environ.get("ENABLE_WANDB", "1").lower() in {
+    "1", "true", "yes", "on"
+}
+cfg.wandb_project = os.environ.get("WANDB_PROJECT", "wam-speedup")
+cfg.wandb_entity = os.environ.get("WANDB_ENTITY", None)
+cfg.wandb_run_name = os.environ.get("WANDB_NAME", None)
 cfg.seed = 42
